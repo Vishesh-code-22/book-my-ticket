@@ -11,6 +11,10 @@ import pg from "pg";
 import { dirname } from "path";
 import { fileURLToPath } from "url";
 import cors from "cors";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import crypto from "crypto";
+import "dotenv/config";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -36,6 +40,23 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+const generateAccessToken = (payload) => {
+    console.log(process.env.JWT_ACCESS_SECRET);
+
+    return jwt.sign(payload, process.env.JWT_ACCESS_SECRET, {
+        expiresIn: process.env.JWT_ACCESS_EXPIRES_IN,
+    });
+};
+
+const generateRefreshToken = (payload) => {
+    return jwt.sign(payload, process.env.JWT_REFRESH_SECRET, {
+        expiresIn: process.env.JWT_REFRESH_EXPIRES_IN,
+    });
+};
+
+const hashToken = (token) =>
+    crypto.createHash("sha256").update(token).digest("hex");
+
 app.get("/", (req, res) => {
     res.sendFile(__dirname + "/index.html");
 });
@@ -44,8 +65,174 @@ app.get("/", (req, res) => {
 app.post("/api/register", async (req, res) => {
     /* 
         - Take data from req
-        - 
+        - Check for exactly 4 fields
+        - Check if all the keys are present
+        - Put validations on name, email, password
+        - Check if user exists
+            - If yes, send error in response
+            - If no, save the user data in db and send res ok
     */
+
+    const { name, email, password } = req.body;
+    if (!name || !email || !password) {
+        res.status(400).json({
+            message: "One or more fields are missing",
+        });
+    }
+
+    if (typeof name !== "string") {
+        res.status(400).json({
+            message: "Name must be a string",
+        });
+    }
+
+    if (name.length < 2 || name.length > 100) {
+        res.status(400).json({
+            message: "Name length must be between 2-100",
+        });
+    }
+
+    if (!/^[A-Za-z ]+$/.test(name)) {
+        res.status(400).json({
+            message: "Name can only contain letters and spaces",
+        });
+    }
+
+    if (email.length < 3 || email.length > 254) {
+        res.status(400).json({
+            message: "Email length should be between 3 and 255",
+        });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.toLowerCase())) {
+        res.status(400).json({
+            message: "Email format incorrect",
+        });
+    }
+
+    const existingUser = await pool.query(
+        "SELECT * FROM users where email = $1",
+        [email.toLowerCase()],
+    );
+
+    if (existingUser.rows.length > 0) {
+        res.status(400).json({
+            message: "User with this email already exists",
+        });
+    }
+
+    if (password.length < 8 || password.length > 128) {
+        res.status(400).json({
+            message: "Password length must be between 8 and 128",
+        });
+    }
+
+    const encryptedPassword = await bcrypt.hash(password, 12);
+    const sql = `
+        INSERT INTO users (name, email, password)
+        VALUES ($1, $2, $3)
+        RETURNING *
+    `;
+
+    const result = await pool.query(sql, [name, email, encryptedPassword]);
+    const user = result.rows[0];
+
+    delete user.password;
+    delete user.refresh_token;
+
+    res.status(200).json(user);
+});
+
+app.post("/api/login", async (req, res) => {
+    /*
+        - Take data from req
+        - Check for exactly 2 fields
+        - Check if all keys are present
+        - Validate email and password
+        - Check if user exists
+            - If no, send error in response
+        - Check password
+            - If not matched, send error in res
+        - Send access and refresh token
+    */
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+        res.status(400).json({
+            message: "One or more fields are missing",
+        });
+    }
+
+    if (email.length < 3 || email.length > 254) {
+        res.status(400).json({
+            message: "Email length should be between 3 and 255",
+        });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.toLowerCase())) {
+        res.status(400).json({
+            message: "Email format incorrect",
+        });
+    }
+
+    const existingUser = await pool.query(
+        "SELECT * FROM users where email = $1",
+        [email.toLowerCase()],
+    );
+
+    if (existingUser.rows.length === 0) {
+        res.status(400).json({
+            message: "User does no exist, please register",
+        });
+    }
+
+    if (password.length < 8 || password.length > 128) {
+        res.status(400).json({
+            message: "Password length must be between 8 and 128",
+        });
+    }
+
+    const encryptedPassword = await pool.query(
+        "SELECT password FROM users where email = $1",
+        [email.toLowerCase()],
+    );
+
+    const isPasswordCorrect = bcrypt.compare(
+        password,
+        encryptedPassword.rows[0].password,
+    );
+    if (!isPasswordCorrect) {
+        res.status(400).json({
+            message: "Password doesn't match",
+        });
+    }
+
+    const accessToken = generateAccessToken({ id: existingUser.rows[0].id });
+    const refreshToken = generateRefreshToken({ id: existingUser.rows[0].id });
+    const hashedRefreshToken = hashToken(refreshToken);
+
+    await pool.query(
+        `
+            UPDATE users 
+            SET refresh_token = $1
+            WHERE email = $2
+        `,
+        [hashedRefreshToken, email.toLowerCase()],
+    );
+
+    const user = existingUser.rows[0];
+
+    delete user.password;
+    delete user.refresh_token;
+
+    res.status(200)
+        .cookie("refreshToken", refreshToken, {
+            httpOnly: true,
+            secure: true,
+            sameSite: "strict",
+            maxAge: 7 * 24 * 60 * 60 * 1000,
+        })
+        .json({ user, accessToken });
 });
 
 //get all seats
